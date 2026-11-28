@@ -9,6 +9,7 @@
 
 pub mod backend;
 pub mod detect;
+pub mod helper;
 pub mod http;
 pub mod install;
 pub mod login;

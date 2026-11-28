@@ -168,6 +168,9 @@ pub struct Capabilities {
     /// The launcher can update itself in place and restart (an installed build, not a dev build or
     /// a Flatpak). Without it the UI offers the download instead.
     pub self_update: bool,
+    /// Installs/updates into protected locations happen without a per-operation UAC/polkit prompt,
+    /// because a privileged helper service is installed and reachable. Without it each install asks.
+    pub silent_installs: bool,
 }
 
 /// The UI's view of a backend.

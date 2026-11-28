@@ -57,6 +57,8 @@ pub struct NativeBackend {
     platform: Option<Platform>,
     /// How this launcher is installed, when it can replace itself.
     self_install: Option<crate::self_update::Install>,
+    /// Privileged helper, when one is installed and reachable (silent installs).
+    helper: Option<crate::helper::HelperClient>,
 }
 
 impl NativeBackend {
@@ -89,7 +91,8 @@ impl NativeBackend {
             launcher_release: Mutex::new(None),
             last_check: Mutex::new(None),
         });
-        let backend = Self { shared, paths, http, source, platform: native_platform(), self_install: crate::self_update::current() };
+        let helper = crate::helper::HelperClient::probe();
+        let backend = Self { shared, paths, http, source, platform: native_platform(), self_install: crate::self_update::current(), helper };
         backend.replay_cache();
         backend.detect_all();
         backend
@@ -220,20 +223,65 @@ impl NativeBackend {
         let http = self.http.clone();
         let platform = self.platform;
         let options = self.options();
+        let helper = self.helper.clone();
         std::thread::spawn(move || {
             let existing = shared.installed.lock().unwrap_or_else(PoisonError::into_inner).get(app.id).cloned();
             let record = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner).apps.get(app.id).cloned();
             let result = if uninstall {
-                shared.emit(Event::Progress { app: app.id.to_string(), phase: JobPhase::Removing });
-                match &existing {
-                    Some(inst) => install::uninstall(app, inst, record.as_ref()).map(|()| {
+                if let Some(h) = helper.clone() {
+                    shared.emit(Event::Progress { app: app.id.to_string(), phase: JobPhase::Removing });
+                    let res = h.uninstall(app.id);
+                    if res.is_ok() {
                         let mut m = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner);
                         if m.apps.remove(app.id).is_some() {
                             let _ = m.save(&paths.manifest());
                         }
-                        format!("{} was removed", app.name)
-                    }),
-                    None => Err(format!("{} isn't installed", app.name)),
+                    }
+                    res.map(|m| m)
+                } else {
+                    shared.emit(Event::Progress { app: app.id.to_string(), phase: JobPhase::Removing });
+                    match &existing {
+                        Some(inst) => install::uninstall(app, inst, record.as_ref()).map(|()| {
+                            let mut m = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner);
+                            if m.apps.remove(app.id).is_some() {
+                                let _ = m.save(&paths.manifest());
+                            }
+                            format!("{} was removed", app.name)
+                        }),
+                        None => Err(format!("{} isn't installed", app.name)),
+                    }
+                }
+            } else if let Some(h) = helper {
+                // Privileged helper path: no per-operation UAC prompt.
+                let release = shared.latest.lock().unwrap_or_else(PoisonError::into_inner).get(app.id).cloned();
+                match (release, platform) {
+                    (Some(rel), Some(plat)) => {
+                        let planned = planned_asset(app, &rel, plat, &options, existing.as_ref(), record.as_ref());
+                        match planned {
+                            Some((asset, _kind)) => {
+                                let version = rel.version_label();
+                                let res = h.install(app.id, &version, &asset.url, asset.sha256.clone(), |hp| {
+                                    let phase = match hp {
+                                        crate::helper::HelperProgress::Downloading { done, total } => JobPhase::Downloading { done, total },
+                                        crate::helper::HelperProgress::Reconnecting { done, total } => JobPhase::Reconnecting { done, total },
+                                        crate::helper::HelperProgress::Verifying => JobPhase::Verifying,
+                                        crate::helper::HelperProgress::Installing => JobPhase::Installing,
+                                        crate::helper::HelperProgress::Removing => JobPhase::Removing,
+                                    };
+                                    shared.emit(Event::Progress { app: app.id.to_string(), phase });
+                                });
+                                if res.is_ok() {
+                                    let mut m = shared.manifest.lock().unwrap_or_else(PoisonError::into_inner);
+                                    if m.apps.remove(app.id).is_some() {
+                                        let _ = m.save(&paths.manifest());
+                                    }
+                                }
+                                res
+                            }
+                            None => Err(format!("{} {} has no download for this system", app.name, rel.version_label())),
+                        }
+                    }
+                    _ => Err("the latest release hasn't been found yet. Check for updates first.".into()),
                 }
             } else {
                 let r = run_install(app, &shared, &paths, http.as_ref(), platform, &options, existing.as_ref(), record.as_ref(), &stop);
@@ -265,6 +313,49 @@ impl NativeBackend {
     /// Downloads the newer launcher, puts it in place and asks the UI to quit so it can start.
     fn update_launcher(&self) {
         let id = LAUNCHER_ID.to_string();
+        // Privileged helper path: silent self-update.
+        if let Some(h) = self.helper.clone() {
+            let Some(platform) = self.platform else {
+                self.shared.emit(Event::JobFinished { app: id, result: Err("this system isn't supported".into()) });
+                return;
+            };
+            let Some(release) = self.shared.launcher_release.lock().unwrap_or_else(PoisonError::into_inner).clone() else { return };
+            let url = match launcher_download(&release, platform) {
+                Some(u) => u,
+                None => {
+                    self.shared.emit(Event::JobFinished { app: id, result: Err("no launcher download for this system".into()) });
+                    return;
+                }
+            };
+            let stop = Arc::new(Stop::default());
+            {
+                let mut jobs = self.shared.jobs.lock().unwrap_or_else(PoisonError::into_inner);
+                if jobs.contains_key(&id) {
+                    return;
+                }
+                jobs.insert(id.clone(), stop.clone());
+            }
+            let (shared, _) = (self.shared.clone(), self.paths.clone());
+            let version = release.version_label();
+            std::thread::spawn(move || {
+                let res = h.install("artcraft-launcher", &version, &url, None, |hp| {
+                    let phase = match hp {
+                        crate::helper::HelperProgress::Downloading { done, total } => JobPhase::Downloading { done, total },
+                        crate::helper::HelperProgress::Reconnecting { done, total } => JobPhase::Reconnecting { done, total },
+                        crate::helper::HelperProgress::Verifying => JobPhase::Verifying,
+                        crate::helper::HelperProgress::Installing => JobPhase::Installing,
+                        crate::helper::HelperProgress::Removing => JobPhase::Removing,
+                    };
+                    shared.emit(Event::Progress { app: LAUNCHER_ID.to_string(), phase });
+                });
+                shared.jobs.lock().unwrap_or_else(PoisonError::into_inner).remove(LAUNCHER_ID);
+                match res {
+                    Ok(_) => shared.emit(Event::LauncherRestarting),
+                    Err(e) => shared.emit(Event::JobFinished { app: LAUNCHER_ID.to_string(), result: Err(e) }),
+                }
+            });
+            return;
+        }
         let (Some(install), Some(platform)) = (self.self_install.clone(), self.platform) else {
             self.shared.emit(Event::JobFinished {
                 app: id,
@@ -427,6 +518,11 @@ impl Backend for NativeBackend {
                 }
             }
             Command::Cancel { app } => {
+                if let Some(h) = self.helper.clone() {
+                    let _ = h.cancel(&app);
+                    self.shared.emit(Event::Paused { app, download: None });
+                    return;
+                }
                 let running = self.shared.jobs.lock().unwrap_or_else(PoisonError::into_inner).get(&app).cloned();
                 match running {
                     Some(stop) => stop.cancel(),
@@ -485,7 +581,7 @@ impl Backend for NativeBackend {
             Some(Os::Windows) => "Show in Explorer",
             _ => "Show in Files",
         };
-        Capabilities { manage_apps: true, reveal_label, self_update: self.self_install.is_some() }
+        Capabilities { manage_apps: true, reveal_label, self_update: self.self_install.is_some(), silent_installs: self.helper.is_some() }
     }
 
     fn platform(&self) -> Option<Platform> {

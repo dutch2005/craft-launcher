@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- Minimal WiX sketch for installing the launcher + privileged helper service. -->
+  <Product Id="*" Name="ArtCraft Launcher" Language="1033" Version="0.1.0" Manufacturer="ArtCraft" UpgradeCode="12345678-1234-1234-1234-123456789012">
+    <Package InstallerVersion="200" Compressed="yes" InstallScope="perMachine" />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="ProgramFilesFolder">
+        <Directory Id="INSTALLFOLDER" Name="ArtCraft Launcher">
+          <Component Id="LauncherExe" Guid="*">
+            <File Id="LauncherExeFile" Source="artcraft-launcher.exe" KeyPath="yes" />
+          </Component>
+          <Component Id="HelperExe" Guid="*">
+            <File Id="HelperExeFile" Source="artcraft-launcher-helper.exe" KeyPath="yes" />
+            <ServiceInstall Id="HelperServiceInstall" Name="ArtCraftLauncherService" DisplayName="ArtCraft Launcher Helper"
+                            Description="Privileged helper for silent installs" Start="auto" Type="ownProcess" ErrorControl="normal"
+                            Account="LocalSystem" />
+            <ServiceControl Id="HelperServiceControl" Name="ArtCraftLauncherService" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+          </Component>
+        </Directory>
+      </Directory>
+    </Directory>
+
+    <Feature Id="ProductFeature" Title="ArtCraft Launcher" Level="1">
+      <ComponentRef Id="LauncherExe" />
+      <ComponentRef Id="HelperExe" />
+    </Feature>
+  </Product>
+</Wix>

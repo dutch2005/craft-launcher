@@ -1,0 +1,23 @@
+[package]
+name = "artcraft-launcher-helper"
+description = "Privileged helper for ArtCraft Launcher: installs/updates Craft Apps into protected locations without per-operation UAC prompts"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "artcraft-launcher-helper"
+path = "src/main.rs"
+
+[dependencies]
+artcraft-launcher-core = { workspace = true }
+artcraft-launcher-native = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+log = { workspace = true }
+env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-service = { workspace = true }
